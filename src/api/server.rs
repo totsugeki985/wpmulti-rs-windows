@@ -298,25 +298,43 @@ enum AcceptedAdminConn {
     Tcp(TcpStream),
 }
 
-/// Accept the next Admin API connection: the Unix socket listener when
-/// present (Unix), else the loopback TCP listener, else pend forever
-/// (a socket- and TCP-less server then waits on shutdown). Split by
-/// platform because `tokio::net::UnixListener` does not exist off
-/// Unix.
+/// Accept the next Admin API connection. When both a Unix socket and a
+/// loopback TCP listener are bound, `tokio::select!` multiplexes them so
+/// either transport can be served; the previous sequential "try Unix,
+/// then TCP" shape starved TCP — the Unix `accept()` future is polled
+/// first and blocks, so a TCP-only client (the Python client on
+/// non-Unix, and any `listen`-based client when a socket also exists)
+/// could hang forever. With only one transport configured it simply
+/// awaits that listener; with none it pends until shutdown. Split by
+/// platform because `tokio::net::UnixListener` does not exist off Unix.
 #[cfg(unix)]
 async fn accept_either(
     unix: Option<&UnixListener>,
     tcp: Option<&TcpListener>,
 ) -> std::io::Result<AcceptedAdminConn> {
-    if let Some(listener) = unix {
-        let (stream, _peer) = listener.accept().await?;
-        return Ok(AcceptedAdminConn::Unix(stream));
+    match (unix, tcp) {
+        (Some(unix), Some(tcp)) => {
+            tokio::select! {
+                res = unix.accept() => {
+                    let (stream, _peer) = res?;
+                    Ok(AcceptedAdminConn::Unix(stream))
+                }
+                res = tcp.accept() => {
+                    let (stream, _peer) = res?;
+                    Ok(AcceptedAdminConn::Tcp(stream))
+                }
+            }
+        }
+        (Some(unix), None) => {
+            let (stream, _peer) = unix.accept().await?;
+            Ok(AcceptedAdminConn::Unix(stream))
+        }
+        (None, Some(tcp)) => {
+            let (stream, _peer) = tcp.accept().await?;
+            Ok(AcceptedAdminConn::Tcp(stream))
+        }
+        (None, None) => std::future::pending().await,
     }
-    if let Some(listener) = tcp {
-        let (stream, _peer) = listener.accept().await?;
-        return Ok(AcceptedAdminConn::Tcp(stream));
-    }
-    std::future::pending().await
 }
 
 #[cfg(not(unix))]

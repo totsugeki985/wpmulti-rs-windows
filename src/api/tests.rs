@@ -528,6 +528,74 @@ async fn test_admin_server_loopback_tcp_serves_without_token() {
 
 #[tokio::test]
 #[cfg(unix)]
+async fn test_admin_server_unix_and_tcp_both_served_not_starved() {
+    // Regression: when a Unix socket AND a loopback TCP listener are
+    // both bound, the accept loop must multiplex them. The old
+    // sequential "try Unix, then TCP" shape polled the Unix accept
+    // first; once a Unix connection arrived, `listener.accept().await`
+    // blocked and the TCP client was never served (it hung forever).
+    // Here both transports are open at once and BOTH must answer, so a
+    // starved transport trips the timeout instead of passing silently.
+    use tokio::net::TcpStream;
+    use tokio::net::UnixStream;
+
+    let temp = tempfile::TempDir::new().expect("temp");
+    let sock_path = temp.path().join("wpmulti.sock");
+    let manager = create_test_manager();
+    let server = AdminServer::new(
+        Some(sock_path.clone()),
+        Some("127.0.0.1:0".parse().expect("listen addr")),
+        manager,
+    );
+    let listen = server
+        .start()
+        .await
+        .expect("server started with both transports");
+    assert_eq!(listen.socket.as_deref(), Some(sock_path.as_path()));
+    let addr = listen.tcp.expect("loopback TCP address must be bound");
+
+    // Open one connection on each transport up front (before any
+    // request) so the accept loop must truly interleave both.
+    let socket_conn = UnixStream::connect(&sock_path).await.expect("unix connect");
+    let tcp_conn = TcpStream::connect(addr).await.expect("tcp connect");
+
+    let request = b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    let (socket_resp, tcp_resp) = tokio::time::timeout(Duration::from_secs(15), async move {
+        let socket = async {
+            let mut c = socket_conn;
+            c.write_all(request).await.expect("unix write");
+            let mut buf = Vec::new();
+            c.read_to_end(&mut buf).await.expect("unix read");
+            String::from_utf8_lossy(&buf).into_owned()
+        };
+        let tcp = async {
+            let mut c = tcp_conn;
+            c.write_all(request).await.expect("tcp write");
+            let mut buf = Vec::new();
+            c.read_to_end(&mut buf).await.expect("tcp read");
+            String::from_utf8_lossy(&buf).into_owned()
+        };
+        (socket.await, tcp.await)
+    })
+    .await
+    .expect("both transports must be served while both are open (no starvation)");
+
+    assert!(
+        socket_resp.starts_with("HTTP/1.1 200 OK"),
+        "unix request: {socket_resp}"
+    );
+    assert!(socket_resp.contains("\"status\":\"ok\""));
+    assert!(
+        tcp_resp.starts_with("HTTP/1.1 200 OK"),
+        "tcp request: {tcp_resp}"
+    );
+    assert!(tcp_resp.contains("\"status\":\"ok\""));
+
+    server.stop().await;
+}
+
+#[tokio::test]
+#[cfg(unix)]
 async fn test_admin_server_unix_socket_stale_removed_live_rejected() {
     // A stale file at the socket path is removed on bind; a socket
     // owned by a live daemon is never hijacked.

@@ -512,3 +512,113 @@ posture as the socket model.
 | `[admin] listen = "127.0.0.1:PORT"` | ✅ fixed loopback port; unset → ephemeral + port file |
 
 **Still not possible on Windows:** VPN mode / TUN (needs Wintun; §6.2).
+
+## 10. Windows: `activate`/`probe` terminate the daemon — root cause & fix
+
+Symptom: `GET /status` and `GET /tunnels` worked on the Windows daemon, but
+`POST /tunnels/<id>/activate` and `POST /tunnels/<id>/probe` caused the whole
+process to "error out and terminate".
+
+### 10.1 Why only those two endpoints
+
+`status`/`tunnels` are pure in-memory registry reads
+(`TunnelManager::get_tunnel_stats()` + the listener list). They never boot a
+tunnel, never spawn a background task, and never touch live WireGuard or
+DNS I/O. `activate` calls `activate_tunnel`, and `probe` calls
+`probe_tunnel`, which activates **and then** forces a real WireGuard
+handshake with the first peer **and** runs an in-tunnel egress DNS probe.
+Those are the only Admin endpoints that spawn real OS-resource background
+tasks (gotatun device + its send/receive/timer tasks, smoltcp netstack
+reactor) and perform live network I/O, i.e. the only endpoints that can reach
+a Windows-runtime-specific code path (notably gotatun's Windows UDP GSO
+`sendmsg`/`cmsg` send path, which is only active on real Windows and only
+when data is actually sent, such as the egress DNS query).
+
+### 10.2 Root cause: `panic = "abort"` turns any task panic into a kill
+
+`[profile.release]` was built with `panic = "abort"` (the Windows artifact
+is a release build). A minimal repro proves that in `abort` mode a single
+panic in **any** spawned task aborts the **entire** process, and
+`catch_unwind` cannot stop it. So one panic — anywhere on the
+`activate`/`probe` live-data path — terminates the daemon silently or with
+a bare panic line. That is exactly the reported behavior, and it is why
+`status`/`tunnels` (which never enter the path) were unaffected.
+
+### 10.3 What was reproduced (and what wasn't)
+
+The Windows build was run under Wine (with a `bcryptprimitives.dll` stub for
+the missing `ProcessPrng`, which must return `TRUE`). Under Wine:
+
+- `health`, `status`, `tunnels`, `activate`, `probe` all answered over TCP and
+  the daemon stayed alive.
+- Dead peer: handshake timed out; `probe` returned
+  `{"ok":false,"message":"Handshake timed out"}`. No crash.
+- Live peer (a standalone mock WireGuard peer completing real handshakes and
+  answering DNS): tunnel became `Active healthy`; `probe` returned
+  `{"ok":true,"message":"Handshake OK, egress verified"}`; `activate`
+  succeeded. **No crash, on IPv4 and IPv6 loopback.**
+
+So the crash was **not** reproduced under Wine. The key Windows-only path
+Wine did not exercise is gotatun's Windows UDP GSO send path
+(`gotatun/src/udp/socket/windows.rs`): on real Windows `MAX_GSO_SEGMENTS`
+is large and a GSO `sendmsg` is used, while Wine's WinSock falls back to a
+simple `send_to`. That GSO path is the most Windows-specific live-data code
+and is exactly what a real `probe` egress DNS query sends through. The exact
+panicking line is therefore a Windows-runtime line this sandbox cannot reach.
+
+### 10.4 Fix
+
+Three coordinated changes (no `Cargo.toml` dependency changes; only the
+profile `panic` setting):
+
+1. **`Cargo.toml` — `[profile.release]` `panic = "abort"` → `"unwind"`.**
+   This is the root-cause fix: a panic in one Admin request/task now confines
+   to that task (the handler errors out) instead of killing the daemon. This
+   mirrors the repo's existing `release-android` rationale (FFI/task
+   survival). `catch_unwind` does **not** work in `abort` mode, so the
+   profile change is the only thing that actually stops the termination.
+
+2. **Daemon panic hook (`src/cli/commands.rs::install_daemon_panic_hook`,
+   installed from `cmd_run`).** Forwards each panic's message, `file:line`
+   site, thread name, and a forced backtrace through `tracing::error!`, so
+   it lands in the daemon log retrievable via `GET /logs` — the user confirms
+   `logs` works. This captures the exact Windows-specific panic site next
+   time without a debugger. It is `Once`-guarded and chains to the previous
+   hook so the default stderr output (and the TUI terminal hook) is preserved.
+
+3. **Admin accept-loop starvation fix (`src/api/server.rs::accept_either`).**
+   While reproducing on Linux the *new* TCP transport, a real bug was found
+   and fixed: when both a Unix socket **and** `[admin] listen` are bound, the
+   old sequential "try Unix, then TCP" shape polled the Unix `accept()` first
+   and blocked there, so a TCP client could hang forever. The accept loop now
+   multiplexes both listeners with `tokio::select!`. Regression test:
+   `test_admin_server_unix_and_tcp_both_served_not_starved` (both transports
+   open at once; both must answer within a timeout). On Windows (no Unix
+   socket) this path is TCP-only and unaffected, but the fix removes a latent
+   hang whenever both transports are configured.
+
+### 10.5 Verification
+
+- **Linux (Rust 1.100.0):** `cargo fmt --check` clean;
+  `cargo clippy --locked --all-targets -- -D warnings` clean;
+  `cargo nextest run --locked --lib --bins --tests --no-fail-fast` →
+  **607/607 pass**, including the new
+  `test_admin_server_unix_and_tcp_both_served_not_starved` and
+  `test_daemon_panic_hook_routes_through_tracing`.
+- **Windows (cross-compile `x86_64-pc-windows-gnu`):**
+  `cargo build -p wpmulti --target x86_64-pc-windows-gnu --profile release`
+  → `wpmulti.exe`, warning-free apart from the same pre-existing
+  `src/netstack/tun.rs` dead-code warning (present on the clean tree too,
+  unrelated to this change).
+- **Wine end-to-end** with a live mock WireGuard peer: `activate` + `probe`
+  succeed (egress verified) and the daemon stays alive; dead-peer `probe`
+  returns `ok:false, "Handshake timed out"` without crashing.
+
+### 10.6 If the exact Windows panic is still not confirmed
+
+Because the panic site is a Windows-only runtime path, the release+unwind
+binary plus the new panic hook is the right instrument to run on the user's
+Windows machine: `activate`/`probe` will now *not* terminate the daemon, and
+the next panic will be logged with its exact `file:line` via `GET /logs`,
+pinpointing whether it is in the gotatun Windows UDP/GSO path, DNS parsing,
+the smoltcp reactor, or lifecycle activation.

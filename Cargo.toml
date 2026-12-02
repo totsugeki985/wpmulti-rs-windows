@@ -71,7 +71,14 @@ ring = ["gotatun/ring"]
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+# A long-running daemon must not die because a single spawned task
+# panicked. With panic=abort (the old value here) the *entire* process
+# terminates on any panic, so a panic in one Admin API request or in a
+# tunnel's background task killed `status`/`tunnels`/proxy along with
+# it. Unwinding confines a panic to the task that raised it: that
+# handler/task errors out and the daemon keeps serving. Same survival
+# rationale as the Android (UniFFI) profile below.
+panic = "unwind"
 strip = "symbols"
 
 [profile.dev.package."*"]
@@ -79,7 +86,8 @@ opt-level = 2
 
 # Android (UniFFI) profile: panic must unwind so a Rust panic at the FFI
 # boundary becomes a Kotlin exception instead of crashing the process.
-# The daemon's [profile.release] stays panic=abort and is untouched.
+# The daemon's [profile.release] now also unwinds (see the panic= note
+# above), so this profile keeps unwind while relaxing LTO/strip for .so.
 [profile.release-android]
 inherits = "release"
 panic = "unwind"

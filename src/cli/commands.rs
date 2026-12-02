@@ -40,6 +40,50 @@ fn init_logging(log_level: crate::config::LogLevel, log_buffer: &crate::tui::Tui
     .try_init();
 }
 
+/// Route panics in the daemon through the daemon's `tracing` logger.
+///
+/// With `panic = "unwind"` (see `Cargo.toml`) a panic in any spawned task is
+/// confined to that task, but the *default* panic hook only prints a single
+/// `thread '<name>' panicked at ...` line to stderr — easy to miss, and not
+/// captured by the Admin `GET /logs` endpoint (the log buffer). This hook
+/// forwards the panic's message, `file:line` site, thread name, and a forced
+/// backtrace through `tracing::error!`, so it lands in the retrievable log
+/// buffer. That is what lets the exact Windows-specific panic site be
+/// identified from the logs without a debugger. Installed once per process,
+/// and it chains to the previously installed hook so the default stderr
+/// output (and the TUI terminal hook, if ever active) is preserved.
+pub(crate) fn install_daemon_panic_hook() {
+    use std::backtrace::Backtrace;
+    use std::sync::Once;
+
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let message = info
+                .payload()
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| info.payload().downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic payload".to_string());
+            let thread = std::thread::current()
+                .name()
+                .unwrap_or("<unnamed>")
+                .to_string();
+            let (file, line, column) = info.location().map_or(("<unknown>", 0, 0), |loc| {
+                (loc.file(), loc.line(), loc.column())
+            });
+            let backtrace = Backtrace::force_capture().to_string();
+            tracing::error!(
+                thread, file, line, column, %backtrace,
+                "daemon task panicked (contained; the daemon keeps running): {message}"
+            );
+            // Preserve prior behavior (default stderr output / TUI hook).
+            prev(info);
+        }));
+    });
+}
+
 const DEFAULT_DAEMON_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct ShutdownSignalGuard {
@@ -590,6 +634,7 @@ pub async fn cmd_run(
         manager.set_config_path(cfg_path.clone());
     }
     init_logging(config.global.log_level, &tui_log_buffer);
+    install_daemon_panic_hook();
 
     let admin_server = start_admin_server(&config, &manager).await?;
 

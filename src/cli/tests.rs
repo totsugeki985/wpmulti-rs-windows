@@ -8,7 +8,7 @@ use tempfile::tempdir;
 
 use crate::cli::commands::{
     admin_api_call_error, cmd_run, cmd_validate, discover_default_config_in,
-    discover_local_config_in,
+    discover_local_config_in, install_daemon_panic_hook,
 };
 use crate::cli::{Cli, Commands};
 
@@ -842,4 +842,89 @@ fn test_admin_api_call_error_wording() {
         admin_api_call_error("boom".to_string()),
         "Failed to reach Admin API: boom"
     );
+}
+
+#[test]
+fn test_daemon_panic_hook_routes_through_tracing() {
+    // The daemon installs a panic hook so a panic in any spawned task
+    // is logged through `tracing` (and thus into the retrievable Admin
+    // `GET /logs` buffer) with its `file:line` site — instead of only
+    // printing one stderr line. Verify the hook captures the message,
+    // the site, and the thread name. `install_daemon_panic_hook` is
+    // `Once`-guarded and mutates the process-global panic hook, so this
+    // runs as a single plain test (like the rest of the file, not a
+    // parallel tokio runtime) against a freshly built subscriber.
+    use std::panic;
+    use std::sync::{Arc, Mutex};
+
+    // A `tracing` `MakeWriter` over shared captured output, mirroring the
+    // `VecMakeWriter` the proxy log tests use.
+    #[derive(Clone)]
+    struct VecMakeWriter(Arc<Mutex<Vec<u8>>>);
+    struct VecWriter(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for VecWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for VecMakeWriter {
+        type Writer = VecWriter;
+        fn make_writer(&'a self) -> Self::Writer {
+            VecWriter(Arc::clone(&self.0))
+        }
+    }
+
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(VecMakeWriter(Arc::clone(&buf)))
+        .finish();
+    assert!(
+        tracing::subscriber::set_global_default(subscriber).is_ok(),
+        "test subscriber must become the process default"
+    );
+
+    install_daemon_panic_hook();
+
+    let panic_site = "test_daemon_panic_hook_routes_through_tracing";
+    std::thread::Builder::new()
+        .name("wpmulti-panic-hook-test-thread".to_string())
+        .spawn(move || {
+            panic!("wpmulti-panic-hook-unique-marker-4242");
+        })
+        .expect("spawn")
+        .join()
+        .expect_err("thread must panic");
+
+    let captured = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+    assert!(
+        captured.contains("wpmulti-panic-hook-unique-marker-4242"),
+        "hook must log the panic message; got: {captured}"
+    );
+    assert!(
+        captured.contains(panic_site),
+        "hook must log the panic file:line site; got: {captured}"
+    );
+    assert!(
+        captured.contains("wpmulti-panic-hook-test-thread"),
+        "hook must log the panicking thread name; got: {captured}"
+    );
+    // Restore the default hook so other tests in the process are
+    // unaffected by the hook installed for this test.
+    panic::set_hook(Box::new(|info| {
+        let message = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown panic payload".to_string());
+        eprintln!(
+            "thread '{:?}' panicked at {info:?}\n{message}",
+            std::thread::current().name().unwrap_or("<unnamed>")
+        );
+    }));
 }
