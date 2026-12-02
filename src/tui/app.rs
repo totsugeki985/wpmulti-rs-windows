@@ -143,19 +143,25 @@ fn validate_http_request_path(path: &str) -> Result<(), String> {
 }
 
 /// One Admin API endpoint: HTTP over the daemon's Unix socket
-/// (`unix://<absolute path>`). A socket endpoint needs no token: the
-/// socket file (mode 0600, daemon's UID) is the authentication.
-///
-/// The Admin API has no TCP transport: an `http://` URL is rejected
-/// by [`parse_admin_endpoint`] with a clear error instead of
-/// silently falling back.
+/// (`unix://<absolute path>`; the socket file, mode 0600 and owned by
+/// the daemon's UID, is the authentication), or — on platforms without
+/// Unix sockets (and via an explicit `listen` address) — HTTP over a
+/// loopback TCP address (`http://127.0.0.1:<port>`). A non-loopback
+/// host is rejected: the Admin API only binds loopback.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AdminEndpoint {
     #[cfg(unix)]
     Unix(PathBuf),
+    Tcp(std::net::SocketAddr),
 }
 
-/// Parse an Admin API endpoint: `unix://<absolute socket path>` only.
+/// Parse an Admin API endpoint.
+///
+/// `unix://<absolute path>` is a Unix socket endpoint. `http://<host>:<port>`
+/// (and bare `<host>:<port>`) is a loopback TCP endpoint — the host must be
+/// loopback. An `http://` host with no port resolves the port from the daemon's
+/// default port file (written when the daemon bound an ephemeral loopback
+/// port), so `http://127.0.0.1` matches a default daemon.
 pub(crate) fn parse_admin_endpoint(admin_url: &str) -> Result<AdminEndpoint, String> {
     let url = admin_url.trim();
     if let Some(path) = url.strip_prefix("unix://") {
@@ -180,9 +186,74 @@ pub(crate) fn parse_admin_endpoint(admin_url: &str) -> Result<AdminEndpoint, Str
             );
         }
     }
-    Err(format!(
-        "TCP Admin API was removed; use a Unix socket URL like unix:///run/user/1000/wpmulti.sock (got '{admin_url}')"
-    ))
+    parse_loopback_admin_endpoint(url)
+}
+
+/// Parse a loopback TCP Admin API endpoint from `host:port`,
+/// `host:port?`, or a bare loopback `host` (port from the daemon's
+/// default port file). Rejects empty hosts and non-loopback hosts.
+fn parse_loopback_admin_endpoint(url: &str) -> Result<AdminEndpoint, String> {
+    let url = url.strip_prefix("http://").unwrap_or(url);
+    let (host_part, port_part) = url.split_once(':').unwrap_or((url, ""));
+    let host = host_part.trim();
+    if host.is_empty() {
+        return Err("Admin API URL has an empty host".to_string());
+    }
+    if !is_loopback_host(host) {
+        return Err(format!(
+            "Admin API TCP endpoint host '{host}' must be loopback (127.0.0.1 or ::1); non-loopback Admin API binds are not allowed"
+        ));
+    }
+    // An explicit `host:port` uses that port; a bare host (no port) reads the
+    // daemon's default port from its port file.
+    let port = if port_part.trim().is_empty() {
+        default_admin_tcp_port()?
+    } else {
+        port_part
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| format!("invalid Admin API port '{}'", port_part.trim()))?
+    };
+    Ok(AdminEndpoint::Tcp(std::net::SocketAddr::new(
+        loopback_ip_for(host),
+        port,
+    )))
+}
+
+/// True when `host` is a loopback literal or a loopback hostname.
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    if host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]" {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// The loopback IP for a loopback `host` literal (`localhost` -> 127.0.0.1).
+fn loopback_ip_for(host: &str) -> std::net::IpAddr {
+    const DEFAULT_LOOPBACK: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    host.parse::<std::net::IpAddr>()
+        .ok()
+        .filter(std::net::IpAddr::is_loopback)
+        .unwrap_or(DEFAULT_LOOPBACK)
+}
+
+/// The daemon's default Admin API TCP port, read from the port file the
+/// daemon writes when it bound an ephemeral loopback port.
+fn default_admin_tcp_port() -> Result<u16, String> {
+    let path = crate::api::server::admin_port_file_path();
+    let text = std::fs::read_to_string(&path).map_err(|_| format!(
+        "could not read the Admin API port file {}; ensure the daemon is running (it writes this file when it binds an ephemeral loopback port)",
+        path.display()
+    ))?;
+    let addr: std::net::SocketAddr = text
+        .trim()
+        .parse()
+        .map_err(|_| "Admin API port file contained an invalid address".to_string())?;
+    if !addr.ip().is_loopback() {
+        return Err("Admin API port file contains a non-loopback address".to_string());
+    }
+    Ok(addr.port())
 }
 
 /// Execute an HTTP/1.1 request against the Admin API, validating HTTP status and returning body bytes.
@@ -214,6 +285,25 @@ pub(crate) async fn admin_http_request_with_body(
                     .map_err(|e| format!("Failed to connect to Admin API at '{admin_url}': {e}"))?;
             // No token over the socket: the socket file itself is the
             // authentication, so no `Authorization` header is sent.
+            admin_http_exchange(
+                stream,
+                AdminExchange {
+                    host: "localhost",
+                    method,
+                    path,
+                    body_bytes,
+                    io_timeout,
+                },
+            )
+            .await
+        }
+        AdminEndpoint::Tcp(addr) => {
+            let stream = tokio::time::timeout(io_timeout, tokio::net::TcpStream::connect(addr))
+                .await
+                .map_err(|_| format!("Timed out connecting to Admin API at '{admin_url}'"))?
+                .map_err(|e| format!("Failed to connect to Admin API at '{admin_url}': {e}"))?;
+            // Loopback-only: the bind is loopback, so no token is needed
+            // over the connection.
             admin_http_exchange(
                 stream,
                 AdminExchange {

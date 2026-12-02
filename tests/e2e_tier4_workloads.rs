@@ -410,7 +410,7 @@ async fn test_scenario_5_hot_reload_with_active_connections() {
     assert_eq!(manager.tunnel_count(), 3);
 
     let socket_path = temp_admin_socket_path();
-    let server = AdminServer::new(Some(socket_path), Arc::clone(&manager));
+    let server = AdminServer::new(Some(socket_path), None, Arc::clone(&manager));
     let bound = server.start().await.unwrap().socket.expect("socket bound");
     let client = AdminTestClient::new(bound);
 

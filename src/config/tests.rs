@@ -1,6 +1,6 @@
 use super::*;
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -1106,6 +1106,27 @@ fn test_admin_socket_only_needs_no_token() {
     cfg.admin.enabled = true;
     cfg.admin.socket = Some(PathBuf::from("/run/user/1000/wpmulti.sock"));
     assert!(cfg.validate().is_ok());
+}
+
+#[test]
+fn test_admin_listen_loopback_required() {
+    // A loopback listen address is valid.
+    let mut cfg = MainConfig::default();
+    cfg.admin.enabled = true;
+    cfg.admin.listen = Some("127.0.0.1:9090".parse::<SocketAddr>().expect("addr"));
+    assert!(
+        cfg.validate().is_ok(),
+        "loopback admin.listen must be accepted"
+    );
+
+    // A non-loopback listen address is rejected: the Admin API only binds loopback.
+    let mut cfg = MainConfig::default();
+    cfg.admin.enabled = true;
+    cfg.admin.listen = Some("192.168.1.10:9090".parse::<SocketAddr>().expect("addr"));
+    assert!(
+        cfg.validate().is_err(),
+        "a non-loopback admin.listen must fail validation"
+    );
 }
 
 #[test]

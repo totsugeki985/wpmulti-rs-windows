@@ -59,8 +59,10 @@ pub enum Commands {
         after_help = "EXAMPLES:\n  wpmulti top\n  wpmulti top --admin-url unix:///run/user/1000/wpmulti.sock"
     )]
     Top {
-        /// Admin API endpoint to connect to: `unix://<socket path>`.
-        /// With none, the default Unix socket is used.
+        /// Admin API endpoint to connect to: `unix://<socket path>` (Unix)
+        /// or a loopback `http://<host>:<port>` (non-Unix). With none, the
+        /// platform default (Unix socket, or the daemon's loopback port) is
+        /// used.
         #[clap(long)]
         admin_url: Option<String>,
     },
@@ -82,8 +84,10 @@ pub enum Commands {
         after_help = "EXAMPLES:\n  wpmulti status\n  wpmulti status --admin-url unix:///run/user/1000/wpmulti.sock"
     )]
     Status {
-        /// Admin API endpoint to connect to: `unix://<socket path>`.
-        /// With none, the default Unix socket is used.
+        /// Admin API endpoint to connect to: `unix://<socket path>` (Unix)
+        /// or a loopback `http://<host>:<port>` (non-Unix). With none, the
+        /// platform default (Unix socket, or the daemon's loopback port) is
+        /// used.
         #[clap(long)]
         admin_url: Option<String>,
     },
@@ -119,8 +123,10 @@ pub enum Commands {
         /// Target tunnel(s): name, 1-based index, range (1-200), comma list, or 'all'
         target: String,
 
-        /// Admin API endpoint to connect to: `unix://<socket path>`.
-        /// With none, the default Unix socket is used.
+        /// Admin API endpoint to connect to: `unix://<socket path>` (Unix)
+        /// or a loopback `http://<host>:<port>` (non-Unix). With none, the
+        /// platform default (Unix socket, or the daemon's loopback port) is
+        /// used.
         #[clap(long)]
         admin_url: Option<String>,
     },
@@ -134,8 +140,10 @@ pub enum Commands {
         /// Target tunnel(s): name, 1-based index, range (1-200), comma list, or 'all'
         target: String,
 
-        /// Admin API endpoint to connect to: `unix://<socket path>`.
-        /// With none, the default Unix socket is used.
+        /// Admin API endpoint to connect to: `unix://<socket path>` (Unix)
+        /// or a loopback `http://<host>:<port>` (non-Unix). With none, the
+        /// platform default (Unix socket, or the daemon's loopback port) is
+        /// used.
         #[clap(long)]
         admin_url: Option<String>,
     },
@@ -168,21 +176,35 @@ where
 
 /// Resolve the Admin API endpoint for `top`/`status`/`disable`/
 /// `enable`: an explicit `--admin-url` must be a `unix://` socket URL
-/// (`parse_admin_endpoint` rejects TCP URLs); with none, the default
-/// Unix socket is used, so the commands just work against a daemon
-/// started with defaults.
+/// or a loopback `http://` URL (`parse_admin_endpoint` validates both);
+/// with none, the platform default is used — the default Unix socket on
+/// Unix, or `http://127.0.0.1` (port from the daemon's port file) on
+/// non-Unix — so the commands just work against a daemon started with
+/// defaults.
 pub(crate) fn resolve_admin_endpoint_url(admin_url: Option<String>) -> Result<String, String> {
     match admin_url {
         Some(url) => {
             crate::tui::app::parse_admin_endpoint(&url)?;
             Ok(url)
         }
-        None => commands::resolve_admin_socket_path(None).map_or_else(
-            || {
-                Err("cannot determine the default Admin API socket path: set $XDG_RUNTIME_DIR or $HOME, or pass --admin-url".to_string())
-            },
-            |path| Ok(format!("unix://{}", path.display())),
-        ),
+        None => {
+            #[cfg(unix)]
+            {
+                commands::resolve_admin_socket_path(None).map_or_else(
+                    || {
+                        Err("cannot determine the default Admin API socket path: set $XDG_RUNTIME_DIR or $HOME, or pass --admin-url".to_string())
+                    },
+                    |path| Ok(format!("unix://{}", path.display())),
+                )
+            }
+            #[cfg(not(unix))]
+            {
+                // A default non-Unix daemon binds an ephemeral loopback
+                // port recorded in the port file; `http://127.0.0.1`
+                // resolves that port at request time.
+                Ok("http://127.0.0.1".to_string())
+            }
+        }
     }
 }
 

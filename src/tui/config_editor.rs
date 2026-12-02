@@ -72,6 +72,7 @@ pub enum ConfigField {
     SharedListeners,
     AdminEnabled,
     AdminSocket,
+    AdminListen,
     TuiRefreshRateMs,
     TuiDefaultSort,
     HealthCheckThreshold,
@@ -85,7 +86,7 @@ pub enum ConfigField {
 
 impl ConfigField {
     /// Ordered list of all configuration rows rendered in the TUI Config tab.
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 29] = [
         Self::GlobalConfigDir,
         Self::GlobalBindAddress,
         Self::GlobalLogLevel,
@@ -105,6 +106,7 @@ impl ConfigField {
         Self::SharedListeners,
         Self::AdminEnabled,
         Self::AdminSocket,
+        Self::AdminListen,
         Self::TuiRefreshRateMs,
         Self::TuiDefaultSort,
         Self::HealthCheckThreshold,
@@ -146,6 +148,7 @@ impl ConfigField {
             Self::SharedListeners => "shared_listener",
             Self::AdminEnabled => "admin.enabled",
             Self::AdminSocket => "admin.socket",
+            Self::AdminListen => "admin.listen",
             Self::TuiRefreshRateMs => "tui.refresh_rate_ms",
             Self::TuiDefaultSort => "tui.default_sort",
             Self::HealthCheckThreshold => "health_check.threshold",
@@ -188,7 +191,8 @@ impl ConfigField {
             | Self::PerTunnelOverrides
             | Self::SharedListeners
             | Self::AdminEnabled
-            | Self::AdminSocket => ConfigApplyScope::Restart,
+            | Self::AdminSocket
+            | Self::AdminListen => ConfigApplyScope::Restart,
         }
     }
 
@@ -237,6 +241,7 @@ impl ConfigField {
             Self::SharedListeners => a.shared_listeners != b.shared_listeners,
             Self::AdminEnabled => a.admin.enabled != b.admin.enabled,
             Self::AdminSocket => a.admin.socket != b.admin.socket,
+            Self::AdminListen => a.admin.listen != b.admin.listen,
             Self::TuiRefreshRateMs => a.tui.refresh_rate_ms != b.tui.refresh_rate_ms,
             Self::TuiDefaultSort => a.tui.default_sort != b.tui.default_sort,
             Self::HealthCheckThreshold => a.health_check.threshold != b.health_check.threshold,
@@ -301,6 +306,7 @@ impl ConfigField {
             Self::SharedListeners => to.shared_listeners.clone_from(&from.shared_listeners),
             Self::AdminEnabled => to.admin.enabled = from.admin.enabled,
             Self::AdminSocket => to.admin.socket.clone_from(&from.admin.socket),
+            Self::AdminListen => to.admin.listen = from.admin.listen,
             Self::TuiRefreshRateMs => to.tui.refresh_rate_ms = from.tui.refresh_rate_ms,
             Self::TuiDefaultSort => to.tui.default_sort = from.tui.default_sort,
             Self::HealthCheckThreshold => to.health_check.threshold = from.health_check.threshold,
@@ -350,6 +356,10 @@ impl ConfigField {
                 || "<default>".to_string(),
                 |path| path.display().to_string(),
             ),
+            Self::AdminListen => cfg
+                .admin
+                .listen
+                .map_or_else(|| "<default>".to_string(), |addr| addr.to_string()),
             Self::TuiRefreshRateMs => cfg.tui.refresh_rate_ms.to_string(),
             Self::TuiDefaultSort => format_sort_field(cfg.tui.default_sort).to_string(),
             Self::HealthCheckThreshold => cfg.health_check.threshold.to_string(),
@@ -389,6 +399,7 @@ impl ConfigField {
             | Self::PerTunnelBaseHttpPort
             | Self::AdminEnabled
             | Self::AdminSocket
+            | Self::AdminListen
             | Self::TuiRefreshRateMs
             | Self::TuiDefaultSort
             | Self::HealthCheckThreshold
@@ -461,6 +472,7 @@ impl ConfigField {
             | Self::PerTunnelOverrides
             | Self::SharedListeners
             | Self::AdminSocket
+            | Self::AdminListen
             | Self::TuiRefreshRateMs
             | Self::HealthCheckThreshold
             | Self::HealthCheckCooldown
@@ -516,6 +528,10 @@ impl ConfigField {
             Self::SharedListeners => apply_listeners_json(cfg, trimmed),
             Self::AdminSocket => {
                 cfg.admin.socket = parse_socket_path(trimmed)?;
+                Ok(())
+            }
+            Self::AdminListen => {
+                cfg.admin.listen = parse_loopback_listen(trimmed)?;
                 Ok(())
             }
             Self::TuiRefreshRateMs => {
@@ -822,6 +838,24 @@ fn parse_socket_path(trimmed: &str) -> Result<Option<PathBuf>, String> {
         return Err(format!("Socket path '{trimmed}' must be absolute"));
     }
     Ok(Some(path))
+}
+
+/// Parse an Admin loopback TCP listen address: empty means "use the
+/// default ephemeral loopback port" (`None`); otherwise a loopback
+/// `host:port` is required (the Admin API only binds loopback).
+fn parse_loopback_listen(trimmed: &str) -> Result<Option<SocketAddr>, String> {
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let addr = trimmed
+        .parse::<SocketAddr>()
+        .map_err(|_| format!("Listen address '{trimmed}' must be host:port"))?;
+    if !addr.ip().is_loopback() {
+        return Err(format!(
+            "Admin API listen address '{trimmed}' must bind to a loopback address (e.g. 127.0.0.1:9090)"
+        ));
+    }
+    Ok(Some(addr))
 }
 
 fn parse_usize(trimmed: &str) -> Result<usize, String> {

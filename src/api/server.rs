@@ -1,10 +1,15 @@
 //! Embedded asynchronous HTTP Admin REST API server.
 //!
-//! The Admin API is served over a Unix socket only (mode 0600, owned
-//! by the daemon's UID): the socket file itself is the authentication,
-//! so no bearer token exists. TCP support was removed — see
-//! `AdminServer::new`.
+//! The transport is platform-selected:
+//! - Unix: a Unix socket (mode 0600, owned by the daemon's UID) — the
+//!   socket file itself is the authentication, so no bearer token
+//!   exists.
+//! - Non-Unix (Windows): a loopback-only TCP listener, since Unix
+//!   sockets do not exist there. A `127.0.0.1` bind is the pragmatic
+//!   equivalent of the socket file's owner-only access for a local
+//!   dev/monitoring API.
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -23,21 +29,25 @@ use tokio::net::{UnixListener, UnixStream};
 use crate::api::routes::{HttpResponse, handle_admin_request, parse_http_request};
 use crate::core::TunnelManager;
 
-/// What [`AdminServer::start`] bound: the Unix socket path, when one
-/// was configured.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What [`AdminServer::start`] bound: the Unix socket path (when one
+/// was configured) and the loopback TCP address (when a `listen`
+/// address was).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AdminListenInfo {
     pub socket: Option<PathBuf>,
+    pub tcp: Option<SocketAddr>,
 }
 
 /// Embedded HTTP Admin REST API server.
 ///
-/// Serves over the daemon's Unix socket only. There is no TCP
-/// listener and no token: only the daemon's UID can connect to the
-/// socket file (mode 0600).
+/// Serves the Admin REST API over the daemon's Unix socket (Unix) and,
+/// optionally, a loopback-only TCP listener (non-Unix, or when a
+/// `listen` address is set). There is no token: the Unix socket file
+/// (mode 0600) or the loopback bind is the authentication.
 #[derive(Debug)]
 pub struct AdminServer {
     socket_path: Option<PathBuf>,
+    listen: Option<SocketAddr>,
     manager: Arc<TunnelManager>,
     start_time: Instant,
     shutdown_tx: watch::Sender<bool>,
@@ -48,12 +58,19 @@ pub struct AdminServer {
 impl AdminServer {
     /// Construct a new [`AdminServer`].
     ///
-    /// `socket_path` is the Unix socket path (`None` means no socket
-    /// listener, so [`AdminServer::start`] serves nothing).
-    pub fn new(socket_path: Option<PathBuf>, manager: Arc<TunnelManager>) -> Self {
+    /// `socket_path` is the Unix socket path (Unix; `None` = no socket
+    /// listener). `listen` is an optional loopback TCP bind address
+    /// (`None` = no TCP listener). [`AdminServer::start`] serves
+    /// nothing only when neither is set.
+    pub fn new(
+        socket_path: Option<PathBuf>,
+        listen: Option<SocketAddr>,
+        manager: Arc<TunnelManager>,
+    ) -> Self {
         let (shutdown_tx, _) = watch::channel(false);
         Self {
             socket_path,
+            listen,
             manager,
             start_time: Instant::now(),
             shutdown_tx,
@@ -65,6 +82,11 @@ impl AdminServer {
     /// The configured Unix socket path, if any.
     pub fn socket_path(&self) -> Option<&Path> {
         self.socket_path.as_deref()
+    }
+
+    /// The configured loopback TCP bind address, if any.
+    pub const fn listen_addr(&self) -> Option<SocketAddr> {
+        self.listen
     }
 
     /// Start listening and accepting incoming administrative HTTP connections.
@@ -84,14 +106,24 @@ impl AdminServer {
             None => None,
         };
         #[cfg(not(unix))]
-        if self.socket_path.is_some() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "Unix socket Admin API is not supported on this platform",
-            ));
-        }
-        #[cfg(not(unix))]
         let unix_listener: Option<()> = None;
+
+        let tcp_listener = match self.listen {
+            Some(addr) => Some(TcpListener::bind(addr).await.map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!("failed to bind Admin API TCP listener on {addr}: {e}"),
+                )
+            })?),
+            None => None,
+        };
+
+        let tcp_local = tcp_listener
+            .as_ref()
+            .map(TcpListener::local_addr)
+            .transpose()
+            .ok()
+            .flatten();
 
         let manager = Arc::clone(&self.manager);
         let start_time = self.start_time;
@@ -121,10 +153,13 @@ impl AdminServer {
                             break;
                         }
                     }
-                    res = accept_either(unix_listener.as_ref()) => {
+                    res = accept_either(unix_listener.as_ref(), tcp_listener.as_ref()) => {
                         match res {
                             #[cfg(unix)]
                             Ok(AcceptedAdminConn::Unix(stream)) => {
+                                acceptor.spawn_client(&mut client_tasks, stream);
+                            }
+                            Ok(AcceptedAdminConn::Tcp(stream)) => {
                                 acceptor.spawn_client(&mut client_tasks, stream);
                             }
                             Err(e) => {
@@ -139,6 +174,7 @@ impl AdminServer {
 
             #[cfg(unix)]
             drop(unix_listener);
+            drop(tcp_listener);
             let drain_dur = Duration::from_millis(drain_timeout_ms.load(Ordering::Relaxed));
             drain_admin_client_tasks(&mut client_tasks, drain_dur).await;
         });
@@ -146,6 +182,7 @@ impl AdminServer {
         *self.task_handle.lock() = Some(task);
         Ok(AdminListenInfo {
             socket: self.socket_path.clone(),
+            tcp: tcp_local,
         })
     }
 
@@ -249,39 +286,68 @@ async fn bind_admin_unix_socket(path: &Path) -> Result<UnixListener, std::io::Er
     Ok(listener)
 }
 
-/// Accept one Unix socket connection, or pend forever when no socket
-/// listener is configured.
-#[cfg(unix)]
-async fn accept_unix(
-    listener: Option<&UnixListener>,
-) -> std::io::Result<(UnixStream, tokio::net::unix::SocketAddr)> {
-    match listener {
-        Some(listener) => listener.accept().await,
-        None => std::future::pending().await,
-    }
-}
-
-/// One accepted Admin API connection: a Unix socket connection
-/// (Unix only). The accept loop selects on a single `accept_either`
-/// future because `tokio::select!` does not accept `#[cfg]` on its arms.
+/// One accepted Admin API connection: a Unix socket connection (Unix
+/// only) or a loopback TCP connection. The `Unix` variant exists only
+/// on Unix because `tokio::net::UnixStream` does not elsewhere; the
+/// accept loop's `Unix` arm is `#[cfg(unix)]` for the same reason. The
+/// TCP variant serves non-Unix platforms (and, on Unix, an optional
+/// `[admin] listen` address).
 enum AcceptedAdminConn {
     #[cfg(unix)]
     Unix(UnixStream),
+    Tcp(TcpStream),
 }
 
-/// Accept the next Admin API connection from the Unix socket listener.
-/// Pends forever when no listener is configured, so a socket-less
-/// server works unchanged.
+/// Accept the next Admin API connection: the Unix socket listener when
+/// present (Unix), else the loopback TCP listener, else pend forever
+/// (a socket- and TCP-less server then waits on shutdown). Split by
+/// platform because `tokio::net::UnixListener` does not exist off
+/// Unix.
 #[cfg(unix)]
-async fn accept_either(unix: Option<&UnixListener>) -> std::io::Result<AcceptedAdminConn> {
-    accept_unix(unix)
-        .await
-        .map(|(stream, _peer_addr)| AcceptedAdminConn::Unix(stream))
+async fn accept_either(
+    unix: Option<&UnixListener>,
+    tcp: Option<&TcpListener>,
+) -> std::io::Result<AcceptedAdminConn> {
+    if let Some(listener) = unix {
+        let (stream, _peer) = listener.accept().await?;
+        return Ok(AcceptedAdminConn::Unix(stream));
+    }
+    if let Some(listener) = tcp {
+        let (stream, _peer) = listener.accept().await?;
+        return Ok(AcceptedAdminConn::Tcp(stream));
+    }
+    std::future::pending().await
 }
 
 #[cfg(not(unix))]
-async fn accept_either(_unix: Option<&()>) -> std::io::Result<AcceptedAdminConn> {
+async fn accept_either(
+    _unix: Option<&()>,
+    tcp: Option<&TcpListener>,
+) -> std::io::Result<AcceptedAdminConn> {
+    if let Some(listener) = tcp {
+        let (stream, _peer) = listener.accept().await?;
+        return Ok(AcceptedAdminConn::Tcp(stream));
+    }
     std::future::pending().await
+}
+
+/// Where the daemon records the Admin API loopback TCP port, so
+/// `top`/`status` can discover an ephemeral port:
+/// `%APPDATA%\wpmulti\admin.port` on Windows, else
+/// `$HOME/.wpmulti/admin.port`.
+pub fn admin_port_file_path() -> PathBuf {
+    admin_data_dir().join("wpmulti").join("admin.port")
+}
+
+/// Per-user data directory for wpmulti files: `%APPDATA%` on Windows
+/// (the operator's config lives there), else `$HOME`.
+fn admin_data_dir() -> PathBuf {
+    // `%APPDATA%` on Windows (the operator's config lives there), else `$HOME`.
+    let env_var = cfg!(windows).then_some("APPDATA").unwrap_or("HOME");
+    match std::env::var_os(env_var) {
+        Some(v) if !v.is_empty() => PathBuf::from(v),
+        _ => std::env::temp_dir(),
+    }
 }
 
 /// Handle one accept error: `true` keeps serving (after a short

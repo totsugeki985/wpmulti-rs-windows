@@ -10,7 +10,7 @@ use std::io;
 #[cfg(unix)]
 use std::os::fd::{AsFd, AsRawFd};
 #[cfg(windows)]
-use std::os::windows::io::{AsSocket, AsRawSocket};
+use std::os::windows::io::{AsRawSocket, AsSocket};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 

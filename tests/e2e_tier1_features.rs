@@ -1443,7 +1443,7 @@ async fn test_f12_admin_get_health_status() {
     config.admin.socket = Some(socket_path.clone());
 
     let manager = Arc::new(TunnelManager::new(config.clone(), Vec::new()).unwrap());
-    let server = wpmulti::api::AdminServer::new(Some(socket_path), Arc::clone(&manager));
+    let server = wpmulti::api::AdminServer::new(Some(socket_path), None, Arc::clone(&manager));
     let bound = server.start().await.unwrap().socket.expect("socket bound");
 
     let client = AdminTestClient::new(bound);
@@ -1467,7 +1467,7 @@ async fn test_f12_admin_get_status_overview() {
         load_tunnel_config_from_str("t-2", &make_valid_wg_conf()).unwrap(),
     ];
     let manager = Arc::new(TunnelManager::new(config.clone(), tunnels).unwrap());
-    let server = wpmulti::api::AdminServer::new(Some(socket_path), Arc::clone(&manager));
+    let server = wpmulti::api::AdminServer::new(Some(socket_path), None, Arc::clone(&manager));
     let bound = server.start().await.unwrap().socket.expect("socket bound");
 
     let client = AdminTestClient::new(bound);
@@ -1489,7 +1489,7 @@ async fn test_f12_admin_get_tunnels_list() {
 
     let tunnels = vec![load_tunnel_config_from_str("listed-tun", &make_valid_wg_conf()).unwrap()];
     let manager = Arc::new(TunnelManager::new(config.clone(), tunnels).unwrap());
-    let server = wpmulti::api::AdminServer::new(Some(socket_path), Arc::clone(&manager));
+    let server = wpmulti::api::AdminServer::new(Some(socket_path), None, Arc::clone(&manager));
     let bound = server.start().await.unwrap().socket.expect("socket bound");
 
     let client = AdminTestClient::new(bound);
@@ -1513,7 +1513,7 @@ async fn test_f12_admin_activate_and_suspend_endpoints() {
 
     let tunnels = vec![load_tunnel_config_from_str("ctrl-tun", &make_valid_wg_conf()).unwrap()];
     let manager = Arc::new(TunnelManager::new(config.clone(), tunnels).unwrap());
-    let server = wpmulti::api::AdminServer::new(Some(socket_path), Arc::clone(&manager));
+    let server = wpmulti::api::AdminServer::new(Some(socket_path), None, Arc::clone(&manager));
     let bound = server.start().await.unwrap().socket.expect("socket bound");
 
     let client = AdminTestClient::new(bound);
@@ -1546,7 +1546,7 @@ async fn test_f12_admin_prometheus_metrics_exposition() {
     entry.stats.rx_bytes.store(2048, Ordering::SeqCst);
     entry.stats.tx_bytes.store(1024, Ordering::SeqCst);
 
-    let server = wpmulti::api::AdminServer::new(Some(socket_path), Arc::clone(&manager));
+    let server = wpmulti::api::AdminServer::new(Some(socket_path), None, Arc::clone(&manager));
     let bound = server.start().await.unwrap().socket.expect("socket bound");
 
     let client = AdminTestClient::new(bound);

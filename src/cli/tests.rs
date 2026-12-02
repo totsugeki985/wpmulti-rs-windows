@@ -27,6 +27,7 @@ fn test_config_file_owner_trusted() {
 }
 
 #[test]
+#[cfg(unix)]
 fn test_resolve_admin_socket_path() {
     use crate::cli::commands::resolve_admin_socket_path_in;
     use std::ffi::OsStr;
@@ -612,7 +613,7 @@ AllowedIPs = 0.0.0.0/0
 
     let admin_dir = tempdir().expect("tempdir");
     let admin_sock = admin_dir.path().join("wpmulti.sock");
-    let admin_server = AdminServer::new(Some(admin_sock.clone()), Arc::clone(&manager));
+    let admin_server = AdminServer::new(Some(admin_sock.clone()), None, Arc::clone(&manager));
     let listen = admin_server.start().await.unwrap();
     assert_eq!(listen.socket.as_deref(), Some(admin_sock.as_path()));
     manager.start().await.unwrap();

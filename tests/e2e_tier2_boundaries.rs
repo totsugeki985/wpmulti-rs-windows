@@ -1105,7 +1105,7 @@ async fn test_f12_bnd_admin_non_existent_route_returns_404() {
     config.admin.socket = Some(socket_path.clone());
 
     let manager = Arc::new(TunnelManager::new(config.clone(), Vec::new()).unwrap());
-    let server = wpmulti::api::AdminServer::new(Some(socket_path), Arc::clone(&manager));
+    let server = wpmulti::api::AdminServer::new(Some(socket_path), None, Arc::clone(&manager));
     let bound = server.start().await.unwrap().socket.expect("socket bound");
 
     let mut stream = tokio::net::UnixStream::connect(bound).await.unwrap();
@@ -1131,7 +1131,7 @@ async fn test_f12_bnd_admin_get_non_existent_tunnel_returns_404() {
     config.admin.socket = Some(socket_path.clone());
 
     let manager = Arc::new(TunnelManager::new(config.clone(), Vec::new()).unwrap());
-    let server = wpmulti::api::AdminServer::new(Some(socket_path), Arc::clone(&manager));
+    let server = wpmulti::api::AdminServer::new(Some(socket_path), None, Arc::clone(&manager));
     let bound = server.start().await.unwrap().socket.expect("socket bound");
 
     let client = AdminTestClient::new(bound);
@@ -1149,7 +1149,7 @@ async fn test_f12_bnd_admin_metric_not_found() {
     config.admin.socket = Some(socket_path.clone());
 
     let manager = Arc::new(TunnelManager::new(config.clone(), Vec::new()).unwrap());
-    let server = wpmulti::api::AdminServer::new(Some(socket_path), Arc::clone(&manager));
+    let server = wpmulti::api::AdminServer::new(Some(socket_path), None, Arc::clone(&manager));
     let bound = server.start().await.unwrap().socket.expect("socket bound");
 
     let client = AdminTestClient::new(bound);

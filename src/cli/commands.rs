@@ -335,15 +335,53 @@ pub(crate) fn resolve_admin_socket_path(explicit: Option<&Path>) -> Option<PathB
     )
 }
 
-/// Non-Unix platforms have no Unix sockets: only an explicit path is usable.
+/// Resolve the Admin API transport for `run` from `[admin]`:
+/// `(socket path, listen address)`. Unix serves over the Unix socket;
+/// non-Unix (no Unix sockets) serves over a loopback TCP listener,
+/// whose address comes from `[admin] listen` or, when unset, an
+/// ephemeral loopback port (recorded in the port file for discovery).
+fn resolve_admin_transport(
+    socket: Option<&Path>,
+    listen: Option<SocketAddr>,
+) -> Option<(Option<PathBuf>, Option<SocketAddr>)> {
+    #[cfg(unix)]
+    {
+        let path = resolve_admin_socket_path(socket)?;
+        Some((Some(path), listen))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = socket;
+        Some((None, Some(resolve_loopback_admin_addr(listen)?)))
+    }
+}
+
+/// Admin API loopback TCP address: `[admin] listen` when set (already
+/// validated to loopback), else an ephemeral loopback port.
 #[cfg(not(unix))]
-pub(crate) fn resolve_admin_socket_path(explicit: Option<&Path>) -> Option<PathBuf> {
-    explicit.map(Path::to_path_buf)
+fn resolve_loopback_admin_addr(listen: Option<SocketAddr>) -> Option<SocketAddr> {
+    if let Some(addr) = listen {
+        return Some(addr);
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+    Some(listener.local_addr().ok()?)
+}
+
+/// Write the Admin API loopback address to the port file (for
+/// discovery), creating the parent directory.
+async fn write_admin_port_file(file: &Path, addr: &SocketAddr) -> std::io::Result<()> {
+    if let Some(parent) = file.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    tokio::fs::write(file, addr.to_string()).await
 }
 
 /// Testable core of [`resolve_admin_socket_path`]: `xdg_runtime_dir` /
 /// `home` are the environment values (or `None` when unset), and
 /// `run_user_dir` is the `/run/user/<uid>` directory when it exists.
+#[cfg(unix)]
 pub(crate) fn resolve_admin_socket_path_in(
     explicit: Option<&Path>,
     xdg_runtime_dir: Option<&std::ffi::OsStr>,
@@ -446,16 +484,28 @@ async fn start_admin_server(
     if !config.admin.enabled {
         return Ok(None);
     }
-    let socket_path = resolve_admin_socket_path(config.admin.socket.as_deref()).ok_or_else(
-        || {
-            "cannot determine the Admin API socket path: set $XDG_RUNTIME_DIR or $HOME, or set [admin] socket explicitly".to_string()
-        },
-    )?;
-    let srv = AdminServer::new(Some(socket_path), Arc::clone(manager));
-    let listen = srv.start().await?;
-    if let Some(path) = &listen.socket {
+    let (socket_path, listen_addr) =
+        resolve_admin_transport(config.admin.socket.as_deref(), config.admin.listen).ok_or_else(
+            || {
+                "cannot determine the Admin API transport: set [admin] socket (Unix) or [admin] listen (non-Unix), or ensure the platform default can be resolved".to_string()
+            },
+        )?;
+    let srv = AdminServer::new(socket_path, listen_addr, Arc::clone(manager));
+    let info = srv.start().await?;
+    if let Some(path) = &info.socket {
         tracing::info!("Admin API listening on unix socket {}", path.display());
-    } else {
+    }
+    if let Some(addr) = info.tcp {
+        let port_file = crate::api::server::admin_port_file_path();
+        if let Err(e) = write_admin_port_file(&port_file, &addr).await {
+            tracing::warn!(
+                "failed to write Admin API port file {}: {e}",
+                port_file.display()
+            );
+        }
+        tracing::info!("Admin API listening on loopback TCP {addr}");
+    }
+    if info.socket.is_none() && info.tcp.is_none() {
         tracing::info!("Admin API enabled but no listener was configured");
     }
     Ok(Some(srv))

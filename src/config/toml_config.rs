@@ -576,20 +576,34 @@ const fn default_false() -> bool {
 }
 
 /// Admin HTTP REST API section `[admin]`.
+///
+/// The transport is platform-selected: Unix serves over a Unix socket
+/// (`socket`), whose file (mode 0600, daemon's UID) is the
+/// authentication; non-Unix (Windows) serves over a loopback-only TCP
+/// listener (`listen`), since Unix sockets do not exist there.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdminSettings {
     #[serde(default = "default_false")]
     pub enabled: bool,
 
-    /// Unix socket path for the Admin API. `None` (the default) means
-    /// the resolved default path (`$XDG_RUNTIME_DIR/wpmulti.sock`,
-    /// else `/run/user/<uid>/wpmulti.sock`, else
-    /// `$HOME/.wpmulti/wpmulti.sock`). The socket file is created
+    /// Unix socket path for the Admin API (Unix platforms only).
+    /// `None` (the default) means the resolved default path
+    /// (`$XDG_RUNTIME_DIR/wpmulti.sock`, else `/run/user/<uid>/wpmulti.sock`,
+    /// else `$HOME/.wpmulti/wpmulti.sock`). The socket file is created
     /// mode 0600, so only the daemon's UID can connect — no token is
-    /// needed over the socket. The Admin API has no TCP listener.
+    /// needed over the socket. Ignored on non-Unix platforms, which use
+    /// the loopback TCP listener (`listen`).
     #[serde(default)]
     pub socket: Option<PathBuf>,
+
+    /// Loopback TCP bind address for the Admin API on non-Unix
+    /// platforms (e.g. `127.0.0.1:9090`); the host must be loopback.
+    /// `None` (the default) means an ephemeral loopback port, which the
+    /// daemon records in the default lockfile so `top`/`status` can find
+    /// it. Ignored on Unix platforms, which use the Unix socket.
+    #[serde(default)]
+    pub listen: Option<SocketAddr>,
 }
 
 impl std::fmt::Debug for AdminSettings {
@@ -597,6 +611,7 @@ impl std::fmt::Debug for AdminSettings {
         f.debug_struct("AdminSettings")
             .field("enabled", &self.enabled)
             .field("socket", &self.socket)
+            .field("listen", &self.listen)
             .finish()
     }
 }
@@ -808,8 +823,10 @@ impl MainConfig {
         Ok(())
     }
 
-    /// Validate the admin socket path (when enabled): it must be
-    /// absolute when set. There is no TCP listener to validate.
+    /// Validate the Admin API transport config (when enabled):
+    /// `socket` must be an absolute path; `listen` must be a loopback
+    /// address (it is only used on non-Unix platforms, which serve the
+    /// Admin API over a loopback-only TCP listener).
     fn validate_admin_socket(&self) -> Result<(), ConfigError> {
         if !self.admin.enabled {
             return Ok(());
@@ -820,6 +837,13 @@ impl MainConfig {
             return Err(ConfigError::Validation(
                 "admin.socket must be an absolute path".into(),
             ));
+        }
+        if let Some(addr) = self.admin.listen
+            && !addr.ip().is_loopback()
+        {
+            return Err(ConfigError::Validation(format!(
+                "admin.listen must bind to a loopback address (e.g. 127.0.0.1:9090); got {addr}"
+            )));
         }
         Ok(())
     }

@@ -465,7 +465,7 @@ async fn test_pairwise_f12_admin_api_and_f11_lifecycle_control() {
 
     let manager = Arc::new(TunnelManager::new(config, vec![conf]).unwrap());
     let socket_path = temp_admin_socket_path();
-    let server = AdminServer::new(Some(socket_path), Arc::clone(&manager));
+    let server = AdminServer::new(Some(socket_path), None, Arc::clone(&manager));
     let bound = server
         .start()
         .await
@@ -524,7 +524,7 @@ async fn test_pairwise_f12_admin_api_and_f2_hot_reload() {
 
     let manager = Arc::new(TunnelManager::new(cfg, tunnels).unwrap());
     let socket_path = temp_admin_socket_path();
-    let server = AdminServer::new(Some(socket_path), Arc::clone(&manager));
+    let server = AdminServer::new(Some(socket_path), None, Arc::clone(&manager));
     let bound = server.start().await.unwrap().socket.expect("socket bound");
     let client = AdminTestClient::new(bound);
 
@@ -567,7 +567,7 @@ async fn test_pairwise_f13_tui_and_f12_admin_metrics() {
     entry.stats.tx_bytes.store(2097152, Ordering::Relaxed);
 
     let socket_path = temp_admin_socket_path();
-    let server = AdminServer::new(Some(socket_path), Arc::clone(&manager));
+    let server = AdminServer::new(Some(socket_path), None, Arc::clone(&manager));
     let bound = server.start().await.unwrap().socket.expect("socket bound");
     let client = AdminTestClient::new(bound.clone());
 

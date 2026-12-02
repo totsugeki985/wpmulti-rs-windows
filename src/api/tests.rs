@@ -458,7 +458,7 @@ async fn test_admin_server_unix_socket_serves_without_token() {
     let temp = tempfile::TempDir::new().expect("temp");
     let sock_path = temp.path().join("wpmulti.sock");
     let manager = create_test_manager();
-    let server = AdminServer::new(Some(sock_path.clone()), manager);
+    let server = AdminServer::new(Some(sock_path.clone()), None, manager);
     let listen = server.start().await.expect("server started");
     assert_eq!(listen.socket.as_deref(), Some(sock_path.as_path()));
 
@@ -488,6 +488,45 @@ async fn test_admin_server_unix_socket_serves_without_token() {
 }
 
 #[tokio::test]
+async fn test_admin_server_loopback_tcp_serves_without_token() {
+    // The loopback TCP transport (used on non-Unix platforms, and on
+    // Unix via `[admin] listen`): a client reaching the daemon over
+    // 127.0.0.1 is authenticated by the loopback bind, so no token is
+    // needed. Binds an ephemeral loopback port and reads it back.
+    use tokio::net::TcpStream;
+
+    let manager = create_test_manager();
+    let server = AdminServer::new(
+        None,
+        Some("127.0.0.1:0".parse().expect("listen addr")),
+        manager,
+    );
+    let listen = server
+        .start()
+        .await
+        .expect("server started over loopback TCP");
+    assert!(listen.socket.is_none(), "socket transport not configured");
+    let addr = listen.tcp.expect("loopback TCP address must be bound");
+    assert!(addr.ip().is_loopback());
+
+    let mut client = TcpStream::connect(addr).await.expect("connect");
+    client
+        .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp_buf = Vec::new();
+    client.read_to_end(&mut resp_buf).await.unwrap();
+    let resp_str = String::from_utf8_lossy(&resp_buf);
+    assert!(
+        resp_str.starts_with("HTTP/1.1 200 OK"),
+        "tcp request: {resp_str}"
+    );
+    assert!(resp_str.contains("\"status\":\"ok\""));
+
+    server.stop().await;
+}
+
+#[tokio::test]
 #[cfg(unix)]
 async fn test_admin_server_unix_socket_stale_removed_live_rejected() {
     // A stale file at the socket path is removed on bind; a socket
@@ -499,7 +538,7 @@ async fn test_admin_server_unix_socket_stale_removed_live_rejected() {
 
     std::fs::write(&sock_path, b"stale").expect("write stale");
     let manager = create_test_manager();
-    let server = AdminServer::new(Some(sock_path.clone()), manager);
+    let server = AdminServer::new(Some(sock_path.clone()), None, manager);
     let listen = server
         .start()
         .await
@@ -514,7 +553,7 @@ async fn test_admin_server_unix_socket_stale_removed_live_rejected() {
     );
 
     let manager2 = create_test_manager();
-    let server2 = AdminServer::new(Some(sock_path.clone()), manager2);
+    let server2 = AdminServer::new(Some(sock_path.clone()), None, manager2);
     let err = server2.start().await.expect_err("second bind must fail");
     assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
 
@@ -529,7 +568,7 @@ async fn test_admin_server_content_length_limit() {
     let temp = tempfile::TempDir::new().expect("temp");
     let sock_path = temp.path().join("wpmulti.sock");
     let manager = create_test_manager();
-    let server = AdminServer::new(Some(sock_path.clone()), manager);
+    let server = AdminServer::new(Some(sock_path.clone()), None, manager);
     server.start().await.expect("server started");
 
     let mut client = UnixStream::connect(&sock_path).await.expect("connect");
@@ -1057,7 +1096,7 @@ async fn test_admin_server_rejects_oversized_headers() {
     let temp = tempfile::TempDir::new().expect("temp");
     let sock_path = temp.path().join("wpmulti.sock");
     let manager = create_test_manager();
-    let server = AdminServer::new(Some(sock_path.clone()), manager);
+    let server = AdminServer::new(Some(sock_path.clone()), None, manager);
     server.start().await.expect("server started");
 
     let mut stream = UnixStream::connect(&sock_path).await.unwrap();
@@ -1186,7 +1225,7 @@ async fn test_post_config_preserves_placeholder_secrets_reorders_and_persists_to
         .expect("mgr"),
     );
     manager.set_config_path(toml_path.clone());
-    let server = AdminServer::new(Some(sock_path.clone()), Arc::clone(&manager));
+    let server = AdminServer::new(Some(sock_path.clone()), None, Arc::clone(&manager));
     server.start().await.expect("start admin");
 
     let (status, get_body) = socket_http_exchange(&sock_path, "GET", "/config", None).await;
@@ -1271,7 +1310,7 @@ async fn test_post_config_validates_post_merge_and_rotates_new_secrets() {
         .expect("mgr"),
     );
     manager.set_config_path(toml_path.clone());
-    let server = AdminServer::new(Some(sock_path.clone()), Arc::clone(&manager));
+    let server = AdminServer::new(Some(sock_path.clone()), None, Arc::clone(&manager));
     server.start().await.expect("start admin");
 
     let mut rotated = manager.config_snapshot();

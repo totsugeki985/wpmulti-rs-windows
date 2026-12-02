@@ -73,7 +73,7 @@ async fn remote_data_source_for(
     use crate::api::AdminServer;
     let sock_dir = tempfile::TempDir::new().expect("temp dir");
     let sock_path = sock_dir.path().join("wpmulti.sock");
-    let server = AdminServer::new(Some(sock_path.clone()), Arc::clone(mgr));
+    let server = AdminServer::new(Some(sock_path.clone()), None, Arc::clone(mgr));
     let listen = server.start().await.expect("start admin");
     assert_eq!(listen.socket.as_deref(), Some(sock_path.as_path()));
     (
@@ -1265,7 +1265,7 @@ async fn test_tui_remote_socket_config_preserves_redacted_secrets() {
     mgr.set_config_path(toml_path.clone());
     let sock_dir = tempfile::TempDir::new().expect("temp");
     let sock_path = sock_dir.path().join("wpmulti.sock");
-    let server = AdminServer::new(Some(sock_path.clone()), Arc::clone(&mgr));
+    let server = AdminServer::new(Some(sock_path.clone()), None, Arc::clone(&mgr));
     server.start().await.expect("start admin");
 
     let mut app = TuiApp::new(
@@ -1357,7 +1357,7 @@ async fn test_tui_failed_save_leaves_no_redacted_placeholder_on_disk() {
     mgr.set_config_path(toml_path.clone());
     let sock_dir = tempfile::TempDir::new().expect("temp");
     let sock_path = sock_dir.path().join("wpmulti.sock");
-    let server = AdminServer::new(Some(sock_path.clone()), Arc::clone(&mgr));
+    let server = AdminServer::new(Some(sock_path.clone()), None, Arc::clone(&mgr));
     server.start().await.expect("start admin");
 
     let mut app = TuiApp::new(
@@ -1720,7 +1720,7 @@ async fn test_admin_http_request_over_unix_socket() {
     let temp = tempfile::TempDir::new().expect("temp");
     let sock_path = temp.path().join("wpmulti.sock");
     let mgr = Arc::new(TunnelManager::new(MainConfig::default(), Vec::new()).expect("mgr"));
-    let server = AdminServer::new(Some(sock_path.clone()), Arc::clone(&mgr));
+    let server = AdminServer::new(Some(sock_path.clone()), None, Arc::clone(&mgr));
     server.start().await.expect("start admin");
 
     let url = format!("unix://{}", sock_path.display());
@@ -1746,13 +1746,16 @@ fn test_parse_admin_endpoint() {
     // A relative socket path is rejected, as is an empty one.
     assert!(parse_admin_endpoint("unix://relative/wpmulti.sock").is_err());
     assert!(parse_admin_endpoint("unix://").is_err());
-    // TCP is gone: an `http://` URL is rejected with a clear error
-    // pointing at the Unix socket form instead of silently falling back.
-    for url in ["http://127.0.0.1:9090", "http://192.168.1.10:9090"] {
-        let err = parse_admin_endpoint(url).expect_err("http must be rejected");
-        assert!(
-            err.contains("TCP Admin API was removed"),
-            "error must name the removal, got: {err}"
-        );
-    }
+
+    // A loopback TCP endpoint is accepted (the transport used on
+    // non-Unix platforms and via `[admin] listen`).
+    let tcp = parse_admin_endpoint("http://127.0.0.1:9090").expect("loopback tcp must parse");
+    assert_eq!(format!("{tcp:?}"), "Tcp(127.0.0.1:9090)");
+    // A non-loopback host is rejected: the Admin API only binds loopback.
+    let err = parse_admin_endpoint("http://192.168.1.10:9090")
+        .expect_err("non-loopback must be rejected");
+    assert!(
+        err.contains("must be loopback"),
+        "error must name the loopback requirement, got: {err}"
+    );
 }

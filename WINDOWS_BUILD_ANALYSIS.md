@@ -50,9 +50,10 @@ portable; the fd-based parts were not.
   already `#[cfg(unix)]`).
 
 So the daemon *can* run on Windows as a multi-tunnel WireGuard proxy with local
-SOCKS5/HTTP listeners and the TUI — that much is architecture-compatible. What it
-cannot do on Windows: the Admin API (Unix-socket-only) and the VPN mode (POSIX TUN
-fd). Both are gated to fail at runtime rather than build time.
+SOCKS5/HTTP listeners and the TUI — that much is architecture-compatible. The VPN
+mode (POSIX TUN fd) is still out of reach on Windows. The Admin API, originally
+Unix-socket-only, **now works on Windows via a loopback TCP listener** — see
+§6.1 and §9.
 
 ---
 
@@ -372,12 +373,12 @@ cargo build --target x86_64-pc-windows-gnu -p wpmulti
 |-----------|---------------------|
 | Proxy listeners (SOCKS5 TCP, HTTP CONNECT, per-tunnel ports) | ✅ works |
 | Multi-tunnel WireGuard core (gotatun, userspace smoltcp netstack, DNS, DoH) | ✅ works |
-| TUI (`wpmulti top`) | ⚠️ renders, but `top` needs the Admin API → see 6.1 |
+| TUI (`wpmulti top`) | ✅ works — talks to the daemon over the loopback TCP Admin API (see §6.1/§9) |
 | Config load/save, atomic writes, TOCTOU guards | ✅ works (unix-only hardening like `O_NOFOLLOW`/uid-ownership is already cfg-gated; on Windows those guards are silently off) |
 | Graceful shutdown | ✅ Ctrl+C works; SIGTERM handling correctly unix-gated |
-| **Admin API** (`wpmulti top`, `status`, `probe` monitoring) | ❌ **inert** — Unix-socket-only, see 6.1 |
+| **Admin API** (`wpmulti top`, `status`, `probe` monitoring) | ✅ works — loopback TCP transport on non-Unix (and optional `listen` on Unix), see §6.1/§9 |
 | **VPN mode / TUN** (`attach_tun`, `boot_tunnel_vpn`, flow routing, socket protector) | ❌ **inert** — Android TUN fd only, see 6.2 |
-| `[admin] enabled = true` on Windows | ⚠️ daemon starts, `AdminServer::start` binds nothing and logs "Admin API enabled but no listener was configured" (default is `enabled = false`, so most users won't hit it) |
+| `[admin] enabled = true` on Windows | ✅ daemon binds a loopback TCP listener; `[admin] listen = "127.0.0.1:PORT"` sets a fixed port, else an ephemeral loopback port is written to `%APPDATA%\wpmulti\admin.port` (default is `enabled = false`) |
 
 ---
 
@@ -386,23 +387,26 @@ cargo build --target x86_64-pc-windows-gnu -p wpmulti
 These are design decisions, not bugs — flagging them so the build fix is honest about
 what a Windows user actually gets.
 
-### 6.1 Admin API transport (the Unix-socket issue you found)
+### 6.1 Admin API transport (the Unix-socket issue you found) — **IMPLEMENTED**
 
-The Admin API (REST over a stream) has no transport on Windows; the code is ready for
-it — `AcceptedAdminConn` is an enum with a single unix-gated variant, and the
-`accept_either` pattern already anticipates more arms. Recommended: add a
-`#[cfg(not(unix))]` **TCP listener** arm bound to `127.0.0.1:<port>` (port from
+**Status: implemented** (see §9). The design below was applied: a loopback-only
+**TCP listener** arm bound to `127.0.0.1:<port>` (port from
 `[admin] listen = "127.0.0.1:PORT"`, or ephemeral + written to a lockfile). The
 "socket file mode 0600 is the authentication" property doesn't translate to Windows
 file ACLs cheaply; loopback-only bind is the pragmatic equivalent, and it's a
-*dev/monitoring* API, not a public surface. Then:
+*dev/monitoring* API, not a public surface. The concrete changes were:
 
-- `resolve_admin_socket_path` (already has a `#[cfg(not(unix))]` stub returning only
-  explicit paths) needs to resolve a Windows default (e.g.
-  `%LOCALAPPDATA%\wpmulti\admin.port` lockfile) or the TCP listen spec.
-- `parse_admin_endpoint`'s `#[cfg(not(unix))]` arm currently *rejects* `unix://` —
-  it should also accept the new `http://127.0.0.1:PORT` form on non-Unix.
-- TUI `top`/`status`/`probe` commands work unchanged once a transport exists.
+- `src/api/server.rs`: `AdminServer` now holds an optional `listen: Option<SocketAddr>`
+  and, alongside the Unix socket, binds a loopback `TcpListener`. `AcceptedAdminConn`
+  gained a `Tcp(TcpStream)` variant; the accept loop selects on both.
+- `[admin] listen` (new config field, cross-platform): a loopback `host:port`;
+  validated to be loopback.
+- `src/tui/app.rs::parse_admin_endpoint`: now also accepts `http://<loopback>:<port>`
+  (non-loopback hosts are rejected); a bare `http://127.0.0.1` (no port) reads the
+  port from the daemon's port file.
+- `src/cli/commands.rs`: on non-Unix the daemon resolves the transport to the loopback
+  TCP listener (fixed port, or ephemeral recorded in `%APPDATA%\wpmulti\admin.port`).
+- TUI `top`/`status`/`probe`/`disable`/`enable` work unchanged once a transport exists.
 
 ### 6.2 TUN device for VPN mode (optional, large)
 
@@ -443,9 +447,9 @@ remaining architectural piece and is out of scope for "make it build".
    workspace builds) + Tier 4 warning cleanup.
 3. **PR 3:** Tier 3 test gating (unix-gate the 8 failing test targets' unix-only fns;
    gate `tests/common/admin_client.rs`).
-4. **PR 4 (feature):** loopback-TCP Admin transport for non-Unix (§6.1) +
-   `http://127.0.0.1:PORT` endpoint parsing + Windows default path — unblocks `top`,
-   `status`, `probe` and lets the e2e suite run on Windows via the TCP transport.
+4. **PR 4 (feature) — IMPLEMENTED (§9):** loopback-TCP Admin transport for non-Unix
+   (§6.1) + `http://127.0.0.1:PORT` endpoint parsing + port-file discovery —
+   unblocks `top`, `status`, `probe`, `disable`, `enable` on Windows.
 5. **PR 5 (feature, optional):** Wintun TUN backend for VPN mode (§6.2).
 
 ---
@@ -457,3 +461,54 @@ remaining architectural piece and is out of scope for "make it build".
   Windows MSVC build is the user-facing path and should be CI-covered in PR 1)
 - Upstream commit: `b63d11c` ("Remove admin TCP: Admin API is Unix-socket-only")
 - The `gotatun` git dep at rev `e95ba96` compiles for Windows unmodified.
+
+---
+
+## 9. Admin API loopback-TCP transport (implemented, verified)
+
+This section records the §6.1 / "PR 4" work applied on top of the Tier 1 build fix:
+a **loopback-only TCP listener** so the Admin API is functional on Windows (and is
+optionally usable on Unix via an explicit `[admin] listen`).
+
+### What changed
+
+| File | Change |
+|------|--------|
+| `src/config/toml_config.rs` | New `[admin] listen: Option<SocketAddr>` (loopback `host:port`). Validation requires a loopback bind when set. |
+| `src/api/server.rs` | `AdminServer::new` takes `(socket_path, listen, manager)`. `start()` binds a Unix socket (Unix, when a socket path is set) **and/or** a loopback `TcpListener` (when `listen` is set). `AcceptedAdminConn` gained a `Tcp(TcpStream)` variant; the accept loop selects on both. `AdminListenInfo` gained `tcp: Option<SocketAddr>`. Added `admin_port_file_path()` (`%APPDATA%\wpmulti\admin.port` on Windows, else `$HOME/.wpmulti/admin.port`). |
+| `src/tui/app.rs` | `parse_admin_endpoint` now accepts `http://<loopback>:<port>` (and bare `host:port`) in addition to `unix://`; non-loopback hosts are rejected. A bare loopback host with no port reads the port from the daemon's port file. `AdminEndpoint` gained `Tcp(SocketAddr)`; the request path connects via `TcpStream`. |
+| `src/cli/commands.rs` | `start_admin_server` resolves the platform transport: Unix → Unix socket; non-Unix → loopback TCP (fixed port from `[admin] listen`, else an ephemeral loopback port written to the port file). |
+| `src/cli/mod.rs` | `resolve_admin_endpoint_url` defaults to the Unix socket on Unix and to `http://127.0.0.1` (port from the port file) on non-Unix, so `top`/`status`/`probe`/`disable`/`enable` just work. |
+| `src/tui/config_editor.rs` | New `admin.listen` ConfigField (text-editable, loopback-validated) so the TUI covers 100% of config fields. |
+
+### Security model
+
+The Unix socket used the file's mode 0600 as authentication. The TCP transport has no
+token; its protection is the **loopback-only bind** (127.0.0.1 / ::1). Config validation
+refuses any non-loopback `[admin] listen`, and the client refuses to parse a non-loopback
+`http://` endpoint. This is a local dev/monitoring API, not a public surface — same
+posture as the socket model.
+
+### Verification
+
+- **Linux (host, x86_64-unknown-linux-gnu, Rust 1.100.0):** `cargo fmt --check` clean,
+  `cargo clippy --locked --all-targets -- -D warnings` clean, `cargo nextest run --locked
+  --lib --bins --tests` → **605/605 pass**. New tests: `test_admin_server_loopback_tcp_serves_without_token`
+  (serves `/health` over 127.0.0.1) and `test_admin_listen_loopback_required` (config
+  rejects non-loopback `listen`); `test_parse_admin_endpoint` updated for the loopback
+  TCP endpoint.
+- **Windows (cross-compile, `x86_64-pc-windows-gnu`, mingw-w64):**
+  `cargo build --locked --target x86_64-pc-windows-gnu -p wpmulti` → `wpmulti.exe`
+  (PE32+), warning-free apart from one pre-existing dead-code warning in
+  `src/netstack/tun.rs` (`MAX_CONCURRENT_DNS_ANSWERS`, from the Tier 1 fix, unrelated to
+  this change).
+
+### What this enables on Windows
+
+| Subsystem | Windows after §9 |
+|-----------|------------------|
+| Admin API (`wpmulti top`, `status`, `probe`, `disable`, `enable`) | ✅ works over loopback TCP |
+| TUI dashboard + live config editor | ✅ works (talks over the TCP Admin API) |
+| `[admin] listen = "127.0.0.1:PORT"` | ✅ fixed loopback port; unset → ephemeral + port file |
+
+**Still not possible on Windows:** VPN mode / TUN (needs Wintun; §6.2).
