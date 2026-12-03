@@ -646,6 +646,17 @@ pub async fn cmd_run(
         "wpmulti daemon started successfully with {} tunnels",
         total_tunnels
     );
+    // Self-describing guard for the Windows stack-overflow fix: log the
+    // worker-thread stack size so the deep probe/activate path's headroom is
+    // visible in the startup log. The runtime is built with exactly this size
+    // in `main` (see `DAEMON_WORKER_THREAD_STACK_SIZE`); a small value here
+    // means the deep async path can overflow the 1 MB Windows default and
+    // abort with 0xC0000409.
+    tracing::info!(
+        "worker thread stack size = {} bytes ({} MiB)",
+        DAEMON_WORKER_THREAD_STACK_SIZE,
+        DAEMON_WORKER_THREAD_STACK_SIZE / (1024 * 1024)
+    );
     if saved_config_path.is_none() {
         tracing::info!(
             "Running without a config file: dedicated per-tunnel ports active (pass -c <file>, or place wpmulti.toml at ~/.config/wpmulti/wpmulti.toml, for shared listeners & Admin API)."
@@ -1270,3 +1281,16 @@ fn truncate_str(s: &str, max_len: usize) -> String {
         s.to_string()
     }
 }
+/// Worker-thread stack size (bytes) for the daemon's multi-threaded runtime,
+/// set by `main` when it builds the runtime.
+///
+/// 8 MiB matches the Linux (8 MB) worker-thread default the daemon is tuned
+/// for. On Windows a tokio worker thread otherwise inherits the OS default of
+/// **1 MB**, and the deepest `activate`/`probe` path — Admin HTTP handler ->
+/// tunnel activation -> gotatun WireGuard noise handshake -> smoltcp netstack
+/// `poll` -> in-tunnel egress DNS — nests more async frames than 1 MB holds.
+/// The overflow trips the Windows stack guard page, surfaces as
+/// `STATUS_STACK_BUFFER_OVERRUN` (`0xC0000409`) via a BEX64 stack-canary
+/// fault, and terminates the whole daemon. `panic = "unwind"` cannot stop
+/// that (it only contains Rust panics), so the stack must be sized up.
+pub const DAEMON_WORKER_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;

@@ -8,8 +8,8 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 pub use commands::{
-    ProbeResult, cmd_probe, cmd_run, cmd_status, cmd_toggle_tunnels, cmd_top, cmd_validate,
-    run_probe_single,
+    DAEMON_WORKER_THREAD_STACK_SIZE, ProbeResult, cmd_probe, cmd_run, cmd_status,
+    cmd_toggle_tunnels, cmd_top, cmd_validate, run_probe_single,
 };
 
 /// Command line interface for `wpmulti`.
