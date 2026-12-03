@@ -408,7 +408,7 @@ fn resolve_loopback_admin_addr(listen: Option<SocketAddr>) -> Option<SocketAddr>
         return Some(addr);
     }
     let listener = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
-    Some(listener.local_addr().ok()?)
+    listener.local_addr().ok()
 }
 
 /// Write the Admin API loopback address to the port file (for

@@ -1199,16 +1199,22 @@ fn write_and_sync_file(file: &mut std::fs::File, data: &str) -> std::io::Result<
 }
 
 fn is_parent_dir_write_blocked(err: &std::io::Error) -> bool {
-    if err.kind() == std::io::ErrorKind::PermissionDenied {
-        return true;
-    }
-    #[cfg(unix)]
-    if matches!(
+    err.kind() == std::io::ErrorKind::PermissionDenied || unix_write_blocked_extra(err)
+}
+
+/// Extra errno conditions (beyond `PermissionDenied`) that mean the parent
+/// directory is not writable, checked via `raw_os_error` (Unix only).
+#[cfg(unix)]
+fn unix_write_blocked_extra(err: &std::io::Error) -> bool {
+    matches!(
         err.raw_os_error(),
         Some(libc::EACCES | libc::EPERM | libc::EROFS | libc::EBUSY | libc::EXDEV)
-    ) {
-        return true;
-    }
+    )
+}
+
+/// Non-Unix platforms expose no extra write-block errnos.
+#[cfg(not(unix))]
+const fn unix_write_blocked_extra(_err: &std::io::Error) -> bool {
     false
 }
 

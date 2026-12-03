@@ -197,6 +197,7 @@ const DNS_PORT: u16 = 53;
 /// unbounded tasks (audit run-1, `tun-doh-answer-unbounded-spawn`).
 /// Past the bound the dispatcher routes the query through the tunnel
 /// as plain DNS instead of spawning, so no lookup is black-holed.
+#[cfg(unix)]
 const MAX_CONCURRENT_DNS_ANSWERS: usize = 32;
 
 /// 5-tuple identifying one traffic flow: source/destination addresses,

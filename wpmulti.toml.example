@@ -59,8 +59,11 @@ pool = "all"
 
 [admin]
 enabled = true
-bind = "127.0.0.1:9090"
-# auth_token = "change-me"
+# Unix platforms serve the Admin API over a Unix socket; non-Unix
+# (Windows) serves it over a loopback-only TCP listener. The socket file's
+# 0600 mode is the authentication, so no token is used.
+#socket = "/run/user/1000/wpmulti.sock"   # Unix socket path (Unix only; default shown)
+listen = "127.0.0.1:9090"                # loopback TCP bind (non-Unix; must be loopback)
 
 [tui]
 refresh_rate_ms = 500

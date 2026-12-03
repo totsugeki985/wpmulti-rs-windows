@@ -13,5 +13,5 @@ Please include:
 
 ## Security Recommendations
 
-- **Admin API**: Keep `admin.bind` bound to `127.0.0.1` or an isolated management interface; do not expose the Admin REST API directly to untrusted public networks.
+- **Admin API**: Keep the Admin API transport bound to loopback — the Unix socket's 0600 file mode, or a loopback-only `admin.listen` address (e.g. `127.0.0.1`) on non-Unix platforms — and do not expose the Admin REST API directly to untrusted public networks. Config validation rejects any non-loopback `admin.listen`.
 - **WireGuard Configs**: Never commit `.conf` files containing real private keys or `wpmulti.toml` credentials to version control.
