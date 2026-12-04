@@ -22,8 +22,10 @@ use crate::tui::{TuiApp, TuiDataSource, run_terminal_tui};
 
 fn init_logging(log_level: crate::config::LogLevel, log_buffer: &crate::tui::TuiLogBuffer) {
     use std::io::IsTerminal;
-    use tracing_subscriber::fmt::writer::MakeWriterExt;
     use tracing_subscriber::util::SubscriberInitExt;
+
+    use crate::tui::DaemonLogWriterMaker;
+
     let max_level = match log_level {
         crate::config::LogLevel::Trace => tracing::Level::TRACE,
         crate::config::LogLevel::Debug => tracing::Level::DEBUG,
@@ -32,33 +34,71 @@ fn init_logging(log_level: crate::config::LogLevel, log_buffer: &crate::tui::Tui
         crate::config::LogLevel::Error => tracing::Level::ERROR,
     };
     let ansi = super::cli_log_ansi_enabled(false, std::io::stderr().is_terminal());
+    // `DaemonLogWriterMaker` writes every line to the buffer (Admin `GET /logs`)
+    // AND to `stderr`, but it swallows `stderr` I/O errors. The previous
+    // `log_buffer.clone().and(std::io::stderr)` (a `Tee`) propagated a closed
+    // pipe (232) back to the tracing layer, which then `eprintln!`ed an error
+    // that itself panics on a broken pipe — aborting the daemon the moment the
+    // spawning agent closed its output pipe.
     let _ = super::build_cli_tracing_subscriber(
         max_level,
         ansi,
-        log_buffer.clone().and(std::io::stderr),
+        DaemonLogWriterMaker::new(log_buffer.clone()),
     )
     .try_init();
+}
+
+/// Best-effort append to the daemon panic log file
+/// (`%TEMP%\wpmulti_panic.log`). Used so a panic can be diagnosed even when
+/// the daemon's `stderr` is a dead pipe (nothing can be observed otherwise).
+/// Failures are swallowed: this runs *inside* a panic, where we must not add
+/// another failure that could re-panic and abort the process.
+fn write_panic_log(entry: &str) {
+    let path = Path::new(&std::env::temp_dir()).join("wpmulti_panic.log");
+    let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&path) else {
+        return;
+    };
+    let _ = file.write_all(entry.as_bytes());
+}
+
+/// Best-effort write of one (possibly multi-line) record to the process
+/// `stderr`. The `let _ =` is essential: a broken-pipe `stderr` is exactly
+/// the condition this hook must survive, and a failed write must never panic
+/// (which would turn a contained panic into an abort).
+fn write_stderr_safe(text: &str) {
+    let mut err = std::io::stderr().lock();
+    let _ = err.write_all(text.as_bytes());
 }
 
 /// Route panics in the daemon through the daemon's `tracing` logger.
 ///
 /// With `panic = "unwind"` (see `Cargo.toml`) a panic in any spawned task is
-/// confined to that task, but the *default* panic hook only prints a single
-/// `thread '<name>' panicked at ...` line to stderr — easy to miss, and not
-/// captured by the Admin `GET /logs` endpoint (the log buffer). This hook
-/// forwards the panic's message, `file:line` site, thread name, and a forced
-/// backtrace through `tracing::error!`, so it lands in the retrievable log
-/// buffer. That is what lets the exact Windows-specific panic site be
-/// identified from the logs without a debugger. Installed once per process,
-/// and it chains to the previously installed hook so the default stderr
-/// output (and the TUI terminal hook, if ever active) is preserved.
-pub(crate) fn install_daemon_panic_hook() {
+/// confined to that task. This hook records each panic — message,
+/// `file:line` site, thread name, and a forced backtrace — to three places
+/// that are all reachable even when `stderr` is a closed pipe:
+///
+/// 1. the in-memory log buffer (surfaced by Admin `GET /logs`) via
+///    `push_multiline`, so it can be retrieved out-of-band;
+/// 2. the daemon panic log file (`%TEMP%\wpmulti_panic.log`), for
+///    post-mortem diagnosis with no reader attached; and
+/// 3. `stderr`, best-effort (errors swallowed).
+///
+/// It deliberately does **not** `tracing::error!` and does **not** chain to
+/// the previously installed hook. Both of those ultimately write to `stderr`;
+/// when `stderr` is a dead pipe (the spawning agent exited and closed the
+/// output pipe), the write returns `ERROR_BROKEN_PIPE` (232), the std `eprintln`
+/// path turns that into a *second* panic while we are already unwinding the
+/// first, and Rust then aborts (`__fastfail`, exit `0xC0000409`). Writing
+/// straight to the buffer + file + a best-effort `stderr` makes the hook
+/// itself unable to panic, so a contained task panic can never take the daemon
+/// down.
+pub(crate) fn install_daemon_panic_hook(log_buffer: &crate::tui::TuiLogBuffer) {
     use std::backtrace::Backtrace;
     use std::sync::Once;
 
     static INIT: Once = Once::new();
+    let buffer = log_buffer.clone();
     INIT.call_once(|| {
-        let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             let message = info
                 .payload()
@@ -74,12 +114,17 @@ pub(crate) fn install_daemon_panic_hook() {
                 (loc.file(), loc.line(), loc.column())
             });
             let backtrace = Backtrace::force_capture().to_string();
-            tracing::error!(
-                thread, file, line, column, %backtrace,
-                "daemon task panicked (contained; the daemon keeps running): {message}"
+            let record = format!(
+                "daemon task panicked (contained; the daemon keeps running)\n\
+                 thread={thread}\nsite={file}:{line}:{column}\n\
+                 message={message}\nbacktrace:\n{backtrace}"
             );
-            // Preserve prior behavior (default stderr output / TUI hook).
-            prev(info);
+            // 1. Log buffer (retrievable via Admin `GET /logs`).
+            buffer.push_multiline(&record);
+            // 2. Panic log file (survives a closed pipe / no reader).
+            write_panic_log(&format!("{record}\n\n"));
+            // 3. stderr, best-effort only (a broken pipe must not re-panic).
+            write_stderr_safe(&format!("{record}\n"));
         }));
     });
 }
@@ -634,7 +679,7 @@ pub async fn cmd_run(
         manager.set_config_path(cfg_path.clone());
     }
     init_logging(config.global.log_level, &tui_log_buffer);
-    install_daemon_panic_hook();
+    install_daemon_panic_hook(&tui_log_buffer);
 
     let admin_server = start_admin_server(&config, &manager).await?;
 

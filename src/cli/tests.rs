@@ -845,86 +845,69 @@ fn test_admin_api_call_error_wording() {
 }
 
 #[test]
-fn test_daemon_panic_hook_routes_through_tracing() {
-    // The daemon installs a panic hook so a panic in any spawned task
-    // is logged through `tracing` (and thus into the retrievable Admin
-    // `GET /logs` buffer) with its `file:line` site — instead of only
-    // printing one stderr line. Verify the hook captures the message,
-    // the site, and the thread name. `install_daemon_panic_hook` is
-    // `Once`-guarded and mutates the process-global panic hook, so this
-    // runs as a single plain test (like the rest of the file, not a
-    // parallel tokio runtime) against a freshly built subscriber.
+fn test_daemon_panic_hook_records_to_log_buffer_and_file() {
+    // The daemon installs a panic hook so a panic in any spawned task is
+    // recorded to (1) the in-memory log buffer (surfaced by Admin
+    // `GET /logs`), (2) the `%TEMP%\wpmulti_panic.log` file, and (3)
+    // `stderr` (best-effort). Unlike the old hook, it does NOT route through
+    // `tracing` or chain to the previous hook: both of those ultimately write
+    // to `stderr`, and when `stderr` is a closed pipe that write re-panics
+    // while we are already unwinding, which aborts the process (`0xC0000409`).
+    // This test verifies the buffer and the file both capture the panic
+    // message and the panicking thread name (the two invariants that let an
+    // operator pinpoint the panic from `GET /logs` or the file, with no
+    // reader attached to the pipe).
+    //
+    // `install_daemon_panic_hook` is `Once`-guarded and mutates the
+    // process-global panic hook, so this runs as a single plain test (not a
+    // parallel tokio runtime) and restores the previously installed hook.
     use std::panic;
-    use std::sync::{Arc, Mutex};
 
-    // A `tracing` `MakeWriter` over shared captured output, mirroring the
-    // `VecMakeWriter` the proxy log tests use.
-    #[derive(Clone)]
-    struct VecMakeWriter(Arc<Mutex<Vec<u8>>>);
-    struct VecWriter(Arc<Mutex<Vec<u8>>>);
-    impl std::io::Write for VecWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for VecMakeWriter {
-        type Writer = VecWriter;
-        fn make_writer(&'a self) -> Self::Writer {
-            VecWriter(Arc::clone(&self.0))
-        }
-    }
+    let log_buffer = crate::tui::TuiLogBuffer::new(64);
+    // Capture the currently installed hook so we can restore it when done
+    // (in a fresh test process this is the default hook).
+    let prev = panic::take_hook();
+    // Remove any stale panic-log file *before* the panic, so the file
+    // assertion below proves this run wrote it (the marker is hardcoded;
+    // leftover content could otherwise cause a false pass).
+    let panic_log = std::env::temp_dir().join("wpmulti_panic.log");
+    let _ = std::fs::remove_file(&panic_log);
+    install_daemon_panic_hook(&log_buffer);
 
-    let buf = Arc::new(Mutex::new(Vec::new()));
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
-        .with_writer(VecMakeWriter(Arc::clone(&buf)))
-        .finish();
-    assert!(
-        tracing::subscriber::set_global_default(subscriber).is_ok(),
-        "test subscriber must become the process default"
-    );
-
-    install_daemon_panic_hook();
-
-    let panic_site = "test_daemon_panic_hook_routes_through_tracing";
     std::thread::Builder::new()
         .name("wpmulti-panic-hook-test-thread".to_string())
-        .spawn(move || {
+        .spawn(|| {
             panic!("wpmulti-panic-hook-unique-marker-4242");
         })
         .expect("spawn")
         .join()
         .expect_err("thread must panic");
 
-    let captured = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+    // 1. The retrievable log buffer must hold the panic record.
+    let snapshot = log_buffer.snapshot().join("\n");
     assert!(
-        captured.contains("wpmulti-panic-hook-unique-marker-4242"),
-        "hook must log the panic message; got: {captured}"
+        snapshot.contains("wpmulti-panic-hook-unique-marker-4242"),
+        "buffer must hold the panic message; got: {snapshot}"
     );
     assert!(
-        captured.contains(panic_site),
-        "hook must log the panic file:line site; got: {captured}"
+        snapshot.contains("wpmulti-panic-hook-test-thread"),
+        "buffer must hold the panicking thread name; got: {snapshot}"
+    );
+
+    // 2. The `%TEMP%\wpmulti_panic.log` file must also hold it. (Any stale
+    //    file was removed before the panic, so this content is from this run.)
+    let file_content = std::fs::read_to_string(&panic_log).expect("panic log file must exist");
+    assert!(
+        file_content.contains("wpmulti-panic-hook-unique-marker-4242"),
+        "panic log file must hold the message; got: {file_content}"
     );
     assert!(
-        captured.contains("wpmulti-panic-hook-test-thread"),
-        "hook must log the panicking thread name; got: {captured}"
+        file_content.contains("wpmulti-panic-hook-test-thread"),
+        "panic log file must hold the thread name; got: {file_content}"
     );
-    // Restore the default hook so other tests in the process are
-    // unaffected by the hook installed for this test.
-    panic::set_hook(Box::new(|info| {
-        let message = info
-            .payload()
-            .downcast_ref::<&str>()
-            .map(|s| (*s).to_string())
-            .or_else(|| info.payload().downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "unknown panic payload".to_string());
-        eprintln!(
-            "thread '{:?}' panicked at {info:?}\n{message}",
-            std::thread::current().name().unwrap_or("<unnamed>")
-        );
-    }));
+
+    // Clean up the test artifact and restore the hook so other tests in the
+    // process are unaffected by the one installed for this test.
+    let _ = std::fs::remove_file(&panic_log);
+    panic::set_hook(prev);
 }
